@@ -163,6 +163,7 @@ fn main() {
             commands::add_metalink,
             commands::download_next,
             commands::set_queue,
+            commands::set_item_limit,
             commands::open_in_browser,
             commands::is_media_url,
             commands::is_torrent_url,

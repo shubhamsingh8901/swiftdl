@@ -45,7 +45,7 @@ declare global { interface Window { __video?: unknown } }
     const { frac = 0, ...rest } = extra;
     const it: Item = {
       id: nextId++, url: `https://downloads.example.com/files/${encodeURIComponent(filename)}`, filename,
-      path: `${dirFor(category)}\\${filename}`, size, downloaded: status === "completed" ? size : 0, status, error: null, category, queue: "",
+      path: `${dirFor(category)}\\${filename}`, size, downloaded: status === "completed" ? size : 0, status, error: null, category, queue: "", speedLimitKib: 0,
       addedAt: now - ago * 60000, completedAt: status === "completed" ? now - ago * 60000 + 90000 : null,
       resumable: true, headers: [], remaining: [], segments: [], speed: 0, connections: 0, format: null, torrentFiles: null, note: null, ...rest,
     };
@@ -95,13 +95,15 @@ declare global { interface Window { __video?: unknown } }
   }
 
   function step() {
-    const limit = settings.speedLimitKib * 1024;
+    const globalLimit = settings.speedLimitKib * 1024;
     const active = items.filter((i) => i.status === "downloading");
     for (const it of items) {
       if (it.status !== "downloading") { it.speed = 0; it.connections = 0; continue; }
       const segs = sims.get(it.id) || (sims.set(it.id, makeSegs(it.size || 0, settings.connections)), sims.get(it.id)!);
       let perConn = (1.1 + Math.random() * 0.6) * MB; // like a server capping each connection
-      if (limit) perConn = Math.min(perConn, limit / active.length / Math.max(1, segs.length));
+      const ownLimit = (it.speedLimitKib || 0) * 1024;
+      const cap = Math.min(globalLimit ? globalLimit / active.length : Infinity, ownLimit || Infinity);
+      if (Number.isFinite(cap)) perConn = Math.min(perConn, cap / Math.max(1, segs.length));
       let got = 0;
       for (const s of segs) {
         if (s.pos >= s.end) continue;
@@ -196,7 +198,7 @@ declare global { interface Window { __video?: unknown } }
     open_store: () => {}, open_extensions_page: () => {}, open_log: () => {},
     get_item: ({ id }) => JSON.parse(JSON.stringify(items.find((i) => i.id === id) || null)),
     confirm_info: () => (location.search.includes("torrent") ? { url: "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Blender+Open+Movies", filename: "" } : VIDEO && !location.search.includes("yt") ? { url: "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso", filename: "", referrer: "https://ubuntu.com/download/desktop" } : location.search.includes("yt") ? { url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ", filename: "" } : { url: "https://cdn.example.net/releases/Obsidian-2.4.1-setup.exe", filename: "", referrer: "https://obsidian.example.net/download" }),
-    forget_confirm: () => {}, probe_note: () => null, set_url: () => {}, download_next: () => true, set_queue: ({ id, queue }) => { const it = items.find((i) => i.id === id); if (it) it.queue = queue; schedule(); }, add_metalink: async () => ["ubuntu.iso", 3],
+    forget_confirm: () => {}, probe_note: () => null, set_url: () => {}, download_next: () => true, set_queue: ({ id, queue }) => { const it = items.find((i) => i.id === id); if (it) it.queue = queue; schedule(); }, set_item_limit: ({ id, kib }) => { const it = items.find((i) => i.id === id); if (it) { it.speedLimitKib = kib; emit("downloads", clone()); } }, add_metalink: async () => ["ubuntu.iso", 3],
     is_playlist_url: ({ url }: { url: string }) => /playlist\?list=/.test(url),
     probe_playlist: async () => ({ title: "Popular Music Videos", entries: [
       { url: "https://www.youtube.com/watch?v=a1", title: "BELLAKEO (Video Oficial) - Peso Pluma, Anitta", duration: 235 },

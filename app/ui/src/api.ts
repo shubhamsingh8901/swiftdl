@@ -21,6 +21,8 @@ export interface Item {
   error: string | null;
   category: string;
   queue: string;
+  /** This download's own speed cap in KiB/s; 0 = no cap (the global cap still applies). */
+  speedLimitKib: number;
   addedAt: number;
   completedAt: number | null;
   resumable: boolean;
@@ -138,6 +140,7 @@ export interface Commands {
   set_url: [{ id: number; url: string }, void];
   download_next: [{ id: number }, boolean];
   set_queue: [{ id: number; queue: string }, void];
+  set_item_limit: [{ id: number; kib: number }, void];
   add_metalink: [{ url: string }, [string, number]];
   grab_page: [{ url: string }, { url: string; name: string }[]];
   open_in_browser: [{ url: string }, void];

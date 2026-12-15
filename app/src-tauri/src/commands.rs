@@ -365,6 +365,12 @@ pub fn set_queue(m: Mgr, id: u64, queue: String) -> Result<(), String> {
     m.set_queue(id, queue)
 }
 
+/// Sets one download's own speed limit in KiB/s (0 = no limit).
+#[tauri::command]
+pub fn set_item_limit(m: Mgr, id: u64, kib: u64) -> Result<(), String> {
+    m.set_item_limit(id, kib)
+}
+
 /// Replaces a stopped download's address and resumes it.
 #[tauri::command]
 pub fn set_url(m: Mgr, id: u64, url: String) -> Result<(), String> {

@@ -19,6 +19,8 @@ const whenFull = (ms: number | null) => {
 };
 
 const view = $("view");
+// The per-download speed menu, when open (see openLimitMenu).
+let limitMenu: HTMLElement | null = null;
 
 // The window grows and shrinks to fit what it shows.
 const fit = () => {
@@ -36,7 +38,11 @@ const setTitle = (t: string) => { $("w-title").textContent = t; document.title =
 
 $("w-min").onclick = () => win?.minimize();
 $("w-close").onclick = () => (win ? win.close() : window.close());
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("w-close").click(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (limitMenu) { closeLimitMenu(); return; }
+  $("w-close").click();
+});
 document.addEventListener("contextmenu", (e) => { if (!(e.target as HTMLElement & HTMLInputElement).closest<HTMLElement>("input")) e.preventDefault(); });
 
 const params = new URLSearchParams(location.search);
@@ -279,6 +285,84 @@ async function torrentView(token: number, inc: Incoming, settings: Settings, hea
 
 // ---------- progress / complete ----------
 let current: Item | null = null, details = false, armedTimer = 0, unlisten: (() => void) | null = null;
+
+// The same presets as the main window's global speed limit, in KiB/s (0 = off).
+const LIMIT_PRESETS = [0, 256, 1024, 5120, 10240];
+const limitLabel = (kib: number) => (kib ? `${bytes(kib * 1024)}/s` : "No limit");
+
+function closeLimitMenu() {
+  if (!limitMenu) return;
+  limitMenu.remove();
+  limitMenu = null;
+  document.removeEventListener("mousedown", closeLimitIfOutside, true);
+  document.querySelector<HTMLElement>(".p-limit")?.setAttribute("aria-expanded", "false");
+}
+
+function closeLimitIfOutside(e: MouseEvent) {
+  const t = e.target;
+  if (!limitMenu) return;
+  if (t instanceof Element && (limitMenu.contains(t) || t.closest(".p-limit"))) return;
+  closeLimitMenu();
+}
+
+async function setItemLimit(kib: number) {
+  const it = current;
+  closeLimitMenu();
+  if (!it) return;
+  try {
+    await invoke("set_item_limit", { id: it.id, kib });
+    if (current?.id === it.id) {
+      current.speedLimitKib = kib;
+      render();
+    }
+  } catch (e) {
+    // The download may have finished or been removed in the meantime.
+    console.error("could not set the download's speed limit", e);
+  }
+}
+
+function openLimitMenu(anchor: HTMLElement) {
+  if (!current) return;
+  const cur = current.speedLimitKib || 0;
+  const menu = document.createElement("div");
+  menu.className = "menu limit-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML =
+    LIMIT_PRESETS.map((k) => `<button type="button" role="menuitemradio" aria-checked="${k === cur}" data-k="${k}" class="${k === cur ? "on" : ""}"><span>${limitLabel(k)}</span>${k === cur ? `<span class="mcheck">${icon("check")}</span>` : ""}</button>`).join("") +
+    `<div class="msep"></div>
+     <form class="limit-custom">
+       <input type="number" min="1" step="1" inputmode="numeric" placeholder="Custom" aria-label="Custom speed limit in KB/s" value="${LIMIT_PRESETS.includes(cur) ? "" : cur || ""}">
+       <span>KB/s</span>
+       <button type="submit">Set</button>
+     </form>`;
+  document.body.append(menu);
+  limitMenu = menu;
+  const r = anchor.getBoundingClientRect();
+  const below = innerHeight - r.bottom - 8;
+  const above = r.top - 8;
+  const down = menu.offsetHeight <= below || below >= above;
+  const room = Math.max(80, down ? below : above);
+  menu.style.maxHeight = `${room}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
+  menu.style.top = down ? `${r.bottom + 4}px` : `${r.top - 4 - Math.min(menu.offsetHeight, room)}px`;
+  anchor.setAttribute("aria-expanded", "true");
+  menu.addEventListener("click", (ev) => {
+    const b = (ev.target as HTMLElement).closest<HTMLElement>("button[data-k]");
+    if (!b) return;
+    ev.stopPropagation();
+    void setItemLimit(Number(b.dataset.k));
+  });
+  const form = menu.querySelector<HTMLFormElement>(".limit-custom")!;
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const input = form.querySelector<HTMLInputElement>("input")!;
+    const kib = Number.parseInt(input.value, 10);
+    if (!Number.isFinite(kib) || kib < 1) { input.focus(); return; }
+    void setItemLimit(kib);
+  });
+  document.addEventListener("mousedown", closeLimitIfOutside, true);
+}
+
 async function progressView(id: number) {
   current = await invoke("get_item", { id });
   render();
@@ -319,7 +403,7 @@ function render() {
       <div class="d-head">${glyph(cat, it.filename)}<div class="d-name"><b title="${esc(it.filename)}">${esc(it.filename)}</b><div class="d-sub" id="p-sub"></div></div></div>
       <div class="p-top"><span id="p-left"></span><span class="p-pct" id="p-pct"></span></div>
       <div class="segbar" id="p-bar"></div>
-      <div class="p-meta" id="p-right"></div>
+      <div class="p-meta" id="p-right"><span id="p-stats"></span></div>
       <div class="kv" id="p-kv"></div>
       ${showDetails ? `<div class="conn"><div class="cscroll"><table class="ctable"><thead><tr><th>Part</th><th>Size</th><th>Received</th><th>Status</th></tr></thead><tbody id="p-rows"></tbody></table></div></div>` : ""}
       <div class="d-foot">
@@ -344,8 +428,37 @@ function render() {
   const preparing = state === "run" && !!it.note && !it.downloaded;
   $("p-left").textContent = preparing ? "" : state === "done" ? bytes(it.size) : it.size ? `${bytes(it.downloaded)} of ${bytes(it.size)}` : bytes(it.downloaded);
   const conns = it.connections ? `${it.connections} connection${it.connections === 1 ? "" : "s"}` : "";
-  $("p-right").textContent = state === "run" && !finishing && !preparing ? [speed(it.speed), `${dur(eta)} left`, conns].filter(Boolean).join("   ·   ")
+  const limitSupported = !media && !/^ftp:/i.test(it.url);
+  const showLimit = limitSupported && (state === "run" || state === "paused");
+  const statsText = state === "run" && !finishing && !preparing ? [speed(it.speed), `${dur(eta)} left`, conns].filter(Boolean).join("   ·   ")
     : state === "done" ? `Finished ${whenFull(it.completedAt)}` : "";
+  const meta = $("p-right");
+  $("p-stats").textContent = statsText ? (showLimit ? `${statsText}   ·` : statsText) : "";
+  let pill = meta.querySelector<HTMLElement>(".p-limit");
+  if (showLimit) {
+    if (!pill) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "p-limit";
+      btn.title = "Limit the speed of this download";
+      btn.setAttribute("aria-haspopup", "menu");
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (limitMenu) { closeLimitMenu(); return; }
+        openLimitMenu(btn);
+      });
+      meta.append(btn);
+      pill = btn;
+    }
+    const cur = it.speedLimitKib || 0;
+    const html = `${cur ? `Limit: ${limitLabel(cur)}` : "Limit: Off"}${icon("chevDown")}`;
+    if (pill.innerHTML !== html) pill.innerHTML = html;
+    pill.classList.toggle("on", !!cur);
+    pill.setAttribute("aria-expanded", String(!!limitMenu));
+  } else {
+    pill?.remove();
+    if (limitMenu) closeLimitMenu();
+  }
   const bar = $("p-bar");
   bar.className = `segbar ${state} ${!it.size && state === "run" ? "indet" : ""}`;
   segBar(bar, null, undefined, pct);

@@ -39,6 +39,10 @@ pub struct Item {
     /// Empty is the default queue.
     #[serde(default)]
     pub queue: String,
+    /// This download's own speed cap in KiB/s; 0 = no cap. The app-wide
+    /// `Settings::speed_limit_kib` still applies on top of it.
+    #[serde(default)]
+    pub speed_limit_kib: u64,
     pub added_at: u64,
     pub completed_at: Option<u64>,
     pub resumable: bool,
@@ -166,6 +170,10 @@ struct Running {
     last: (u64, Instant),
     speed: f64,
     note: crate::media::Note,
+    /// This download's own limiter, with the app-wide limiter as its parent.
+    limiter: Arc<SpeedLimiter>,
+    /// The per-download cap in KiB/s last given to `limiter`.
+    limit_kib: u64,
 }
 
 struct Inner {
@@ -276,6 +284,7 @@ impl DownloadManager {
                 filename: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(filename.clone()),
                 category,
                 queue: String::new(),
+                speed_limit_kib: 0,
                 path,
                 size: req.size,
                 downloaded: 0,
@@ -410,6 +419,10 @@ impl DownloadManager {
     fn apply_limit(&self, kib: u64) {
         let off = self.limit_off.load(Ordering::Relaxed);
         self.limiter.set_rate(if off { 0 } else { kib * 1024 });
+        // The tray's "Ignore speed limit" covers per-download caps too.
+        for r in self.inner.lock().unwrap().running.values() {
+            r.limiter.set_rate(if off { 0 } else { r.limit_kib.saturating_mul(1024) });
+        }
     }
 
     /// The tray's "Ignore speed limit": flips it, and returns whether it is on.
@@ -471,6 +484,32 @@ impl DownloadManager {
         self.changed();
         self.save();
         self.schedule();
+        Ok(())
+    }
+
+    /// Sets one download's own speed cap in KiB/s (0 = no cap). It applies at
+    /// once while the download is running, and at its next start otherwise.
+    pub fn set_item_limit(self: &Arc<Self>, id: u64, kib: u64) -> Result<(), String> {
+        let off = self.limit_off.load(Ordering::Relaxed);
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(item) = g.items.iter_mut().find(|i| i.id == id) else {
+                return Err("Download not found.".into());
+            };
+            if item.status == Status::Completed {
+                return Err("This download has already finished.".into());
+            }
+            if item.format.is_some() || item.torrent_files.is_some() || crate::ftp::is_ftp(&item.url) {
+                return Err("Speed limits only apply to regular file downloads.".into());
+            }
+            item.speed_limit_kib = kib;
+            if let Some(r) = g.running.get_mut(&id) {
+                r.limit_kib = kib;
+                r.limiter.set_rate(if off { 0 } else { kib.saturating_mul(1024) });
+            }
+        }
+        self.changed();
+        self.save();
         Ok(())
     }
 
@@ -703,7 +742,7 @@ impl DownloadManager {
 
     /// Starts queued downloads until `max_concurrent` are running.
     fn schedule(self: &Arc<Self>) {
-        let to_start: Vec<(u64, Request, Kind, Arc<Progress>, crate::media::Note, CancellationToken)> = {
+        let to_start: Vec<(u64, Request, Kind, Arc<Progress>, crate::media::Note, CancellationToken, Arc<SpeedLimiter>)> = {
             let mut g = self.inner.lock().unwrap();
             let Inner { items, running, settings, restart, .. } = &mut *g;
             // A start time in the future holds the whole queue.
@@ -737,6 +776,9 @@ impl DownloadManager {
                     progress.total.store(item.size.unwrap_or(0), Ordering::Relaxed);
                     let cancel = CancellationToken::new();
                     let note = crate::media::Note::default();
+                    let limit_kib = item.speed_limit_kib;
+                    let rate = if self.limit_off.load(Ordering::Relaxed) { 0 } else { limit_kib.saturating_mul(1024) };
+                    let limiter = Arc::new(SpeedLimiter::for_download(rate, self.limiter.clone()));
                     running.insert(
                         id,
                         Running {
@@ -746,6 +788,8 @@ impl DownloadManager {
                             last: (item.downloaded, Instant::now()),
                             speed: 0.0,
                             note: note.clone(),
+                            limiter: limiter.clone(),
+                            limit_kib,
                         },
                     );
                     let kind = match (&item.torrent_files, &item.format) {
@@ -754,7 +798,7 @@ impl DownloadManager {
                         (None, Some(format)) => Kind::Media(format.clone()),
                         (None, None) => Kind::File,
                     };
-                    (id, req, kind, progress, note, cancel)
+                    (id, req, kind, progress, note, cancel, limiter)
                 })
                 .collect()
         };
@@ -762,7 +806,7 @@ impl DownloadManager {
             return;
         }
         self.open_progress_windows(&to_start.iter().map(|t| t.0).collect::<Vec<_>>());
-        for (id, req, kind, progress, note, cancel) in to_start {
+        for (id, req, kind, progress, note, cancel, limiter) in to_start {
             let this = self.clone();
             tauri::async_runtime::spawn(async move {
                 let check_note = note.clone();
@@ -800,9 +844,9 @@ impl DownloadManager {
                             Ok(Some(direct)) => {
                                 req.url = direct.url;
                                 req.headers = Default::default();
-                                swiftdl_engine::run(&this.client, &req, progress, cancel, this.limiter.clone()).await
+                                swiftdl_engine::run(&this.client, &req, progress, cancel, limiter.clone()).await
                             }
-                            Ok(None) => swiftdl_engine::run(&this.client, &req, progress, cancel, this.limiter.clone()).await,
+                            Ok(None) => swiftdl_engine::run(&this.client, &req, progress, cancel, limiter.clone()).await,
                             Err(e) => Err(e),
                         }
                     }
@@ -1306,6 +1350,7 @@ mod queue_tests {
         tidy_loaded_items(&mut items, &queues);
         assert_eq!(items[0].status, Status::Paused);
         assert_eq!(items[0].queue, "");
+        assert_eq!(items[0].speed_limit_kib, 0, "older items start with no per-download limit");
         assert_eq!(items[1].queue, "", "orphaned queue cleared on startup");
         assert_eq!(items[2].queue, "Keep");
 
