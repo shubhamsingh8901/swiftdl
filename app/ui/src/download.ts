@@ -286,9 +286,12 @@ async function torrentView(token: number, inc: Incoming, settings: Settings, hea
 // ---------- progress / complete ----------
 let current: Item | null = null, details = false, armedTimer = 0, unlisten: (() => void) | null = null;
 
-// The same presets as the main window's global speed limit, in KiB/s (0 = off).
-const LIMIT_PRESETS = [0, 256, 1024, 5120, 10240];
-const limitLabel = (kib: number) => (kib ? `${bytes(kib * 1024)}/s` : "No limit");
+// Presets in KiB/s (0 = off), with a custom entry in KB/s below them.
+const LIMIT_PRESETS = [0, 1024, 2048, 3072, 5120, 10240];
+const limitLabel = (kib: number) => {
+  if (!kib) return "No limit";
+  return kib >= 1024 ? `${Number((kib / 1024).toFixed(2))} MB/s` : `${Math.round(kib)} KB/s`;
+};
 
 function closeLimitMenu() {
   if (!limitMenu) return;
